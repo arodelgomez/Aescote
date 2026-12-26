@@ -173,7 +173,7 @@ const tripOf=x=>x.trip||DEFTRIP;
 function tripList(){const t=S.trips.slice();const legacy=S.allP.some(x=>tripOf(x)===DEFTRIP)||S.allE.some(x=>tripOf(x)===DEFTRIP);
   if(!t.some(x=>x.id===DEFTRIP)&&(!t.length||legacy))t.push({id:DEFTRIP,name:legacy?"Portugal":"Mi viaje",order:0});return t.sort((a,b)=>(a.order||0)-(b.order||0)||a.id.localeCompare(b.id));}
 function applyTrip(){const tl=tripList();if(!tl.some(x=>x.id===S.trip))S.trip=tl[0].id;S.people=S.allP.filter(x=>tripOf(x)===S.trip);S.expenses=S.allE.filter(x=>tripOf(x)===S.trip);}
-function setTrip(id){S.trip=id;S.tripMenu=false;S.tripEdit=false;S.anim=true;S.tripDel=false;TE=null;S.settleOpen=null;S.userSel=null;S.adding=false;try{localStorage.setItem("cuentas-trip",id);}catch(_){}render();}
+function setTrip(id){S.trip=id;S.tripMenu=false;S.tripEdit=false;S.anim=true;S.tripDel=false;TE=null;S.settleOpen=null;S.userSel=null;S.adding=false;try{localStorage.setItem("cuentas-trip",id);}catch(_){}if(!getCode(id))S.mode="local";render();if(getCode(id))syncNow(id);}
 let db=null, readonly=false;
 
 /* ---------- helpers ---------- */
@@ -266,8 +266,9 @@ async function writeDoc(coll,obj){
 async function removeDoc(coll,id){
   if(readonly) return false;
   if(!db){
+    const old=S[ARR[coll]].find(x=>x.id===id); const trip=coll==="trips"?id:(old?tripOf(old):S.trip);
     S[ARR[coll]]=S[ARR[coll]].filter(x=>x.id!==id);
-    S.deleted=S.deleted.filter(d=>!(d.coll===coll&&d.id===id)); S.deleted.push({coll,id,at:Date.now()});
+    S.deleted=S.deleted.filter(d=>!(d.coll===coll&&d.id===id)); S.deleted.push({coll,id,trip,at:Date.now()});
     saveLocal(); render(); queueSync(); return true;
   }
   try{ await db.collection(coll).doc(id).delete(); return true; }
@@ -808,12 +809,17 @@ document.addEventListener("click",e=>{
   if(ch) render();
 },true);
 
-/* ---------- sincronización con el grupo ---------- */
-const CODEKEY="aescote-code";
-function getCode(){try{return localStorage.getItem(CODEKEY)||"";}catch(_){return "";}}
-function setCode(c){try{if(c)localStorage.setItem(CODEKEY,c);else localStorage.removeItem(CODEKEY);}catch(_){}}
-let syncT=0,syncing=false,again=false;
-function queueSync(){clearTimeout(syncT);syncT=setTimeout(syncNow,700);}
+/* ---------- sincronización con el grupo ----------
+   Cada viaje tiene su propio código. Con un código solo se envía y se recibe ese viaje:
+   el script guarda los datos separados por código. */
+const CODESKEY="aescote-codes";
+const OLDKEY="aescote-code", OLDDONE="aescote-code-retired"; // código antiguo, que daba acceso a todos los viajes
+function getCodes(){try{return JSON.parse(localStorage.getItem(CODESKEY)||"{}")||{};}catch(_){return {};}}
+function getCode(id){return getCodes()[id||S.trip]||"";}
+function setCode(id,c){const m=getCodes();if(c)m[id]=c;else delete m[id];try{localStorage.setItem(CODESKEY,JSON.stringify(m));}catch(_){}}
+function newCode(){const A="ABCDEFGHJKLMNPQRSTUVWXYZ23456789";return Array.from(crypto.getRandomValues(new Uint8Array(12)),n=>A[n%32]).join("");}
+let syncT=0,syncing=null;
+function queueSync(){clearTimeout(syncT);syncT=setTimeout(()=>syncNow(),700);}
 function adopt(d){S.trips=d.trips||[];S.allP=d.people||[];S.allE=d.expenses||[];S.deleted=d.deleted||[];saveLocal();}
 /* Une lo del servidor con lo editado en este móvil mientras se esperaba la respuesta. */
 function merge(remote){
@@ -827,26 +833,63 @@ function merge(remote){
   }
   return out;
 }
-async function syncNow(){
-  const code=getCode(); if(!code||!SYNC_URL) return;
-  if(syncing){again=true;return;} syncing=true;
-  try{
-    /* text/plain evita la comprobación previa del navegador, que Apps Script no admite */
-    const r=await fetch(SYNC_URL,{method:"POST",headers:{"content-type":"text/plain;charset=utf-8"},
-      body:JSON.stringify({code,trips:S.trips,people:S.allP,expenses:S.allE,deleted:S.deleted})});
-    if(!r.ok) throw new Error("http "+r.status);
-    const d=await r.json(); if(d.error) throw new Error(d.error);
-    if(code===getCode()){const before=JSON.stringify([S.trips,S.allP,S.allE]);adopt(merge(d));
-      S.mode="sync"; S.lastSync=Date.now(); S.changed=before!==JSON.stringify([S.trips,S.allP,S.allE]);}
-  }catch(e){ S.mode="offline"; S.changed=false; }
-  syncing=false;
-  /* no redibuja mientras se escribe un nombre */
-  const a=document.activeElement; if(!(a&&a.tagName==="INPUT")) render();
-  if(again){again=false;queueSync();}
+async function callServer(code,data){
+  /* text/plain evita la comprobación previa del navegador, que Apps Script no admite */
+  const r=await fetch(SYNC_URL,{method:"POST",headers:{"content-type":"text/plain;charset=utf-8"},
+    body:JSON.stringify({code,trips:[],people:[],expenses:[],deleted:[],...data})});
+  if(!r.ok) throw new Error("http "+r.status);
+  return r.json();
 }
-window.addEventListener("online",queueSync);
+async function syncTrip(id,code){
+  const d=await callServer(code,{trips:S.trips.filter(x=>x.id===id),people:S.allP.filter(x=>tripOf(x)===id),
+    expenses:S.allE.filter(x=>tripOf(x)===id),deleted:S.deleted.filter(x=>!x.trip||x.trip===id)});
+  if(d.error) throw new Error(d.error);
+  if(code!==getCode(id)) return false;
+  const before=JSON.stringify([S.trips,S.allP,S.allE]);
+  adopt(merge({trips:(d.trips||[]).filter(x=>x.id===id),people:(d.people||[]).filter(x=>tripOf(x)===id),
+    expenses:(d.expenses||[]).filter(x=>tripOf(x)===id),deleted:(d.deleted||[]).map(x=>({...x,trip:id}))}));
+  return before!==JSON.stringify([S.trips,S.allP,S.allE]);
+}
+/* Sincroniza los viajes indicados (todos los que tienen código, si no se dice cuál), de uno en uno */
+function syncNow(only){
+  const run=async()=>{
+    let ok=true,changed=false,n=0;
+    for(const [id,code] of Object.entries(getCodes())){
+      if(only&&id!==only) continue; n++;
+      try{ if(await syncTrip(id,code)) changed=true; }catch(e){ ok=false; }
+    }
+    if(!n){S.mode="local";return;}
+    S.mode=ok?"sync":"offline"; if(ok) S.lastSync=Date.now(); S.changed=changed;
+    /* no redibuja mientras se escribe un nombre */
+    const a=document.activeElement; if(!(a&&a.tagName==="INPUT")) render();
+  };
+  syncing=(syncing||Promise.resolve()).then(run,run);
+  return syncing;
+}
+/* Entra en un viaje con su código. Primero solo lee, así un código mal escrito no crea nada */
+async function joinTrip(code){
+  const d=await callServer(code,{});
+  if(d.error||(d.trips||[]).length!==1) return null;
+  const id=d.trips[0].id;
+  /* lo que se hubiera borrado antes en este móvil no debe borrarse para todo el grupo */
+  const remote=new Set(["trips","people","expenses"].flatMap(c=>(d[c]||[]).map(x=>c+"|"+x.id)));
+  S.deleted=S.deleted.filter(x=>x.trip!==id&&!remote.has(x.coll+"|"+x.id));
+  setCode(id,code); await syncNow(id); return id;
+}
+/* El código antiguo se usa una última vez, solo para leer, y ya no se vuelve a enviar nada con él */
+async function retireOldCode(){
+  let old="",done=false; try{old=localStorage.getItem(OLDKEY)||"";done=!!localStorage.getItem(OLDDONE);}catch(_){}
+  if(!old||done||!SYNC_URL) return;
+  try{
+    const d=await callServer(old,{});
+    if(!d.error){adopt(merge(d));S.anim=true;render();}
+    localStorage.setItem(OLDDONE,"1");
+    showNotice("Ahora cada viaje tiene su propio código. En Compartir puedes crearlo o poner el que te hayan pasado.");
+  }catch(_){ /* sin conexión: se reintenta al volver */ }
+}
+window.addEventListener("online",async()=>{await retireOldCode();queueSync();});
 document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible")queueSync();});
-setInterval(()=>{if(document.visibilityState==="visible"&&getCode())syncNow();},20000);
+setInterval(()=>{if(document.visibilityState==="visible"&&getCode())syncNow(S.trip);},20000);
 /* ---------- exportar / importar ---------- */
 function csvCell(v){v=v==null?"":String(v);return /[;"\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v;}
 function euroCell(c){return ((c||0)/100).toFixed(2).replace(".",",");}
@@ -898,15 +941,35 @@ $("export-btn").addEventListener("click",openData);
 
 let shareT=0;
 function openShare(){
-  const code=getCode();
+  const id=S.trip, cur=tripList().find(x=>x.id===id), code=getCode(id);
   const msg=h("div",{class:"hint"});
-  const inp=h("input",{value:code,placeholder:"Código del grupo","aria-label":"Código del grupo",maxlength:"64"});
-  const save=h("button",{class:"primary",text:code?"Cambiar":"Activar"});
   if(code) msg.textContent=S.mode==="sync"?("Sincronizado"+(S.lastSync?" a las "+new Date(S.lastSync).toLocaleTimeString("es-ES",{hour:"2-digit",minute:"2-digit"}):"")+"."):"Pendiente de sincronizar.";
-  save.addEventListener("click",async()=>{const v=inp.value.trim();if(v&&v.length<8){msg.textContent="Usa al menos 8 caracteres.";return;}
-    setCode(v); if(!v){S.mode="local";msg.textContent="Compartir desactivado. Los datos siguen en este teléfono.";render();arm();return;}
-    msg.textContent="Sincronizando…"; await syncNow(); save.textContent="Cambiar";
-    msg.textContent=S.mode==="sync"?"Sincronizado.":"Sin conexión: se sincronizará al volver internet."; arm();});
+  const codeIn=h("input",{value:code,readonly:true,"aria-label":"Código de "+cur.name});
+  const codeBtn=h("button",{type:"button",class:"primary",text:code?"Copiar código":"Crear código"});
+  codeBtn.addEventListener("click",async()=>{
+    const c=getCode(id);
+    if(c){try{await navigator.clipboard.writeText(c);msg.textContent="Código copiado.";}
+      catch(_){codeIn.focus();codeIn.select();msg.textContent="Mantén pulsado el código para copiarlo.";} return;}
+    codeBtn.disabled=true;
+    /* el viaje necesita su ficha para que quien entre con el código lo reciba */
+    if(!S.trips.some(x=>x.id===id)){S.trips.push({id,name:cur.name,order:cur.order||0,updatedAt:Date.now()});saveLocal();}
+    const n=newCode(); setCode(id,n); codeIn.value=n; codeBtn.textContent="Copiar código"; codeBtn.disabled=false; stop.hidden=false;
+    msg.textContent="Sincronizando…"; await syncNow(id);
+    msg.textContent=S.mode==="sync"?"Listo. Pásalo solo a quienes van a «"+cur.name+"».":"Sin conexión: se sincronizará al volver internet."; arm();
+  });
+  const stop=h("button",{type:"button",class:"ghost",text:"Dejar de compartir en este móvil",hidden:!code});
+  stop.addEventListener("click",()=>{setCode(id,"");S.mode="local";codeIn.value="";codeBtn.textContent="Crear código";stop.hidden=true;msg.textContent="Este viaje ya no se sincroniza. Los datos siguen en este teléfono.";render();arm();});
+  const inp=h("input",{placeholder:"Código que te han pasado","aria-label":"Código de otro viaje",maxlength:"64",autocapitalize:"characters"});
+  const join=h("button",{type:"button",class:"primary",text:"Entrar"});
+  const joinMsg=h("div",{class:"hint"});
+  join.addEventListener("click",async()=>{const v=inp.value.replace(/[\s-]/g,"").toUpperCase();
+    if(v.length<8){joinMsg.textContent="El código tiene 12 caracteres.";return;}
+    join.disabled=true; joinMsg.textContent="Buscando el viaje…";
+    try{const t=await joinTrip(v);
+      if(t){setTrip(t);showNotice("");closeSheet();return;}
+      joinMsg.textContent="Ese código no corresponde a ningún viaje.";
+    }catch(_){joinMsg.textContent="Sin conexión. Vuelve a intentarlo.";}
+    join.disabled=false; arm();});
   const cerrar=h("button",{class:"ghost",onclick:closeSheet,text:"Cerrar"});
   const link=location.origin+location.pathname;
   const linkIn=h("input",{value:link,readonly:true,"aria-label":"Enlace de la app"});
@@ -919,14 +982,16 @@ function openShare(){
   const panel=h("div",{id:"share-panel"},
     h("div",{class:"stats-head"},h("h2",{id:"sheet-title",text:"Compartir"}),cerrar),
     h("div",{class:"data-sec"},h("div",{class:"data-row"},linkIn,linkBtn),linkMsg),
-    h("div",{class:"data-sec"},
-      h("div",{class:"data-row"},inp,save),msg));
+    h("div",{class:"data-sec"},h("div",{class:"tit",text:"Código de «"+cur.name+"»"}),
+      h("div",{class:"data-row"},codeIn,codeBtn),msg,stop),
+    h("div",{class:"data-sec"},h("div",{class:"tit",text:"Entrar en otro viaje"}),
+      h("div",{class:"data-row"},inp,join),joinMsg));
   const arm=()=>{clearTimeout(shareT);shareT=setTimeout(()=>{
     if(!panel.isConnected||$("shade").hidden) return;
     if(document.activeElement===inp) return arm();
-    closeSheet();},5000);};
+    closeSheet();},15000);};
   ["pointerdown","input","keydown","focusin"].forEach(ev=>panel.addEventListener(ev,arm));
-  openSheet(()=>[panel]); inp.blur(); cerrar.style.width=save.offsetWidth+"px"; cerrar.style.textAlign="center"; arm();
+  openSheet(()=>[panel]); document.activeElement&&document.activeElement.blur(); arm();
 }
 $("share-btn").addEventListener("click",openShare);
 
@@ -968,7 +1033,8 @@ async function boot(){
   loadLocal();
   S.mode="local";
   S.anim=true; render();
-  if(getCode()) syncNow();
+  await retireOldCode();
+  syncNow();
 }
 boot();
 })();
